@@ -1,18 +1,21 @@
 {
   "name": "autostory",
-  "version": "1.0.0",
-  "description": "Autostory tool v1.0 — link de produto para story no Instagram",
+  "version": "1.1.0",
+  "description": "Autostory tool v1.1.0 — stories a partir de links de produtos ou de fotos",
   "main": "server/index.js",
   "scripts": {
     "start": "node server/index.js",
-    "dev": "node --watch server/index.js"
+    "dev": "node --watch server/index.js",
+    "test": "node --test \"test/**/*.test.js\"",
+    "test:live": "node --test test/live/gemini.live.js"
   },
   "author": "",
   "license": "ISC",
   "dependencies": {
     "cheerio": "^1.2.0",
     "express": "^5.3.0",
-    "multer": "^2.5.0"
+    "multer": "^2.5.0",
+    "sharp": "^0.34.5"
   },
   "engines": {
     "node": ">=20.12"

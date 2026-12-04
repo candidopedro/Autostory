@@ -1,0 +1,22 @@
+# Modelos usados pelo StoryCraft (ferramenta "Foto → Story").
+# AGENTS.md B9: o nome do modelo nunca fica fixo no código; vem daqui, com versão,
+# e é conferido na documentação oficial. Trocar o modelo exige rodar toda a bateria B10.
+
+[analysis]
+# Só analisa a foto e escolhe opções de uma lista fechada. Não gera nem edita pixels.
+model = "gemini-3.5-flash-lite"
+version = "stable"
+latest_update = "2026-07"
+verified_at = "2026-12-04"
+source = "https://aistudio.google.com/docs/models/gemini-3.5-flash-lite"
+api_base = "https://generativelanguage.googleapis.com/v1beta"
+prompt = "analyze.v1"
+
+temperature = 0.2
+seed = 1611
+max_output_tokens = 256
+thinking_level = "MINIMAL"
+timeout_ms = 20000
+
+# B7: nunca BLOCK_NONE nem OFF. O carregador recusa esses valores.
+safety_threshold = "BLOCK_LOW_AND_ABOVE"
