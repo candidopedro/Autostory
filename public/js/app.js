@@ -12,7 +12,6 @@
     mode: Store.get('mode', 'collage'),
     variant: 0,
     canvases: [],
-    me: { loggedIn: false },
   };
 
   // ---------- Utilidades ----------
@@ -442,9 +441,10 @@
       wrap.querySelector('canvas').getContext('2d').drawImage(state.canvases[i], 0, 0);
       drawBoxes(wrap.querySelector('.edit-layer'), state.canvases[i].boxes);
     });
-    $('#previewInfo').textContent = n > 1 ? `${n} stories serão postados.` : mode === 'collage' ? `Colagem com ${imgs.length} fotos.` : '1 story será postado.';
+    $('#previewInfo').textContent = n > 1 ? `${n} stories para compartilhar.` : mode === 'collage' ? `Colagem com ${imgs.length} fotos.` : '1 story pronto para compartilhar.';
     $('#postBtn').disabled = $('#regenBtn').disabled = $('#editBtn').disabled = false;
     updateEditBar();
+    prepareFilesSoon();
   }
 
   function makeStory(i, n) {
@@ -601,122 +601,29 @@
     rerender();
   });
 
-  // ---------- Login / conta ----------
-  async function refreshMe() {
-    try {
-      state.me = await (await fetch('/api/me', { cache: 'no-store' })).json();
-    } catch {
-      state.me = { loggedIn: false };
-    }
-    const label = $('#accountLabel'), av = $('#accountAvatar');
-    label.textContent = state.me.loggedIn ? '@' + state.me.username : 'Entrar';
-    if (state.me.loggedIn && state.me.picture) av.innerHTML = `<img alt="" src="${state.me.picture}">`;
-    return state.me;
+  // ---------- Postar: menu de compartilhamento ----------
+  // As imagens são preparadas logo depois do preview, para o clique em "Postar" abrir o menu
+  // de compartilhamento na hora (o navegador exige que seja dentro do gesto do usuário).
+  let filesJob = null;
+  function prepareFiles() {
+    const canvases = state.canvases;
+    const job = (async () => Share.toFiles(await Promise.all(canvases.map((c) => Renderer.toBlob(c))), 'autostory'))();
+    filesJob = { canvases, job, files: null };
+    job.then((files) => { if (filesJob?.job === job) filesJob.files = files; }).catch(() => {});
+  }
+  let prepTimer;
+  function prepareFilesSoon() {
+    filesJob = null;
+    clearTimeout(prepTimer);
+    prepTimer = setTimeout(prepareFiles, 250);
   }
 
-  function savePending() {
-    try {
-      sessionStorage.setItem('autostory:pending', JSON.stringify({
-        url: state.product?.url || $('#linkInput').value,
-        selected: state.items.filter((x) => x.on).map((x) => x.src),
-        variant: state.variant,
-        price: $('#priceInput').value,
-        oldPrice: $('#oldPriceInput').value,
-        cond: $('#condInput').value,
-      }));
-    } catch {}
-  }
-
-  let loginResolve;
-  function login() {
-    return new Promise((resolve) => {
-      loginResolve = resolve;
-      $('#loginError').hidden = true;
-      if (state.me.loginAvailable === false) {
-        $('#loginError').textContent = 'O login com Instagram ainda não foi configurado no servidor.';
-        $('#loginError').hidden = false;
-      }
-      $('#loginDialog').showModal();
-    });
-  }
-  $('#loginDialog').addEventListener('close', () => {
-    if (loginResolve && !state.me.loggedIn) loginResolve(false);
-  });
-  $('#loginGo').addEventListener('click', () => {
-    savePending();
-    const w = 520, h = 720;
-    const popup = window.open('/auth/instagram', 'autostory-login', `width=${w},height=${h},left=${(screen.width - w) / 2},top=${(screen.height - h) / 2}`);
-    if (!popup) return (location.href = '/auth/instagram'); // popup bloqueado: segue no mesmo separador
-    const poll = setInterval(async () => {
-      if (popup.closed) {
-        clearInterval(poll);
-        const me = await refreshMe();
-        finishLogin(me.loggedIn);
-      }
-    }, 800);
-  });
-  window.addEventListener('message', async (e) => {
-    if (e.origin !== location.origin || e.data?.type !== 'autostory-auth') return;
-    const me = await refreshMe();
-    if (!me.loggedIn && e.data.error) {
-      $('#loginError').textContent = e.data.error;
-      $('#loginError').hidden = false;
-      return;
-    }
-    finishLogin(me.loggedIn);
-  });
-  function finishLogin(ok) {
-    if (!ok) return;
-    if ($('#loginDialog').open) $('#loginDialog').close();
-    toast(`Conectado como @${state.me.username}`, 'success');
-    loginResolve?.(true);
-    loginResolve = null;
-  }
-
-  $('#accountBtn').addEventListener('click', async () => {
-    if (!state.me.loggedIn) return login();
-    $('#accountDialogName').textContent = '@' + state.me.username;
-    $('#accountDialogAvatar').innerHTML = state.me.picture ? `<img alt="" src="${state.me.picture}">` : $('#accountAvatar').innerHTML;
-    $('#accountDialog').showModal();
-  });
-  $('#logoutBtn').addEventListener('click', async () => {
-    await fetch('/api/logout', { method: 'POST' });
-    $('#accountDialog').close();
-    $('#accountAvatar').innerHTML = '<svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="5"/><circle cx="12" cy="12" r="4"/><circle cx="17.5" cy="6.5" r="1" fill="currentColor"/></svg>';
-    await refreshMe();
-    toast('Você saiu da conta.');
-  });
-
-  // ---------- Postar ----------
   $('#postBtn').addEventListener('click', async () => {
     if (!state.canvases.length) return;
-    await refreshMe();
-    if (!state.me.loggedIn && !(await login())) return;
-    const btn = $('#postBtn');
-    busy(btn, true);
-    $('#regenBtn').disabled = true;
-    try {
-      const fd = new FormData();
-      for (const [i, c] of state.canvases.entries()) fd.append('images', await Renderer.toBlob(c), `story-${i + 1}.jpg`);
-      fd.append('productUrl', state.product?.url || '');
-      fd.append('title', state.product?.title || '');
-      fd.append('price', $('#priceInput').value);
-      fd.append('condition', $('#condInput').value.trim());
-      fd.append('highlight', state.hlMode === 'text' ? $('#hlTextInput').value.trim() : state.hlMode === 'hide' ? '' : $('#priceInput').value);
-      const res = await fetch('/api/post', { method: 'POST', body: fd });
-      const data = await res.json().catch(() => ({}));
-      if (res.status === 401) {
-        await refreshMe();
-        throw new Error('Sua sessão expirou. Entre novamente.');
-      }
-      if (!res.ok) throw new Error(data.error || 'Não foi possível postar.');
-      toast(data.posted > 1 ? `${data.posted} stories enviados para o Instagram! 🎉` : 'Story enviado para o Instagram! 🎉', 'success');
-    } catch (err) {
-      toast(err.message, 'error');
-    } finally {
-      busy(btn, false);
-      $('#regenBtn').disabled = false;
-    }
+    if (!filesJob || filesJob.canvases !== state.canvases) prepareFiles();
+    const files = filesJob.files || (await filesJob.job);
+    const r = await Share.share(files, { title: state.product?.title || 'Story' });
+    if (r === 'shared') toast('Pronto! Termine a postagem no app escolhido.', 'success');
   });
 
   // ---------- PWA (app do Chrome) ----------
@@ -740,21 +647,8 @@
   (async () => {
     syncMode();
     await initBackgrounds();
-    await refreshMe();
     const params = new URLSearchParams(location.search);
 
-    // Voltando de um login feito no mesmo separador
-    if (params.has('resume')) {
-      history.replaceState(null, '', '/');
-      let pending = null;
-      try { pending = JSON.parse(sessionStorage.getItem('autostory:pending')); sessionStorage.removeItem('autostory:pending'); } catch {}
-      if (pending?.url) {
-        $('#linkInput').value = pending.url;
-        await extract(pending.url, pending);
-        if (state.me.loggedIn) toast(`Conectado como @${state.me.username}. Toque em Postar.`, 'success');
-      }
-      return;
-    }
     // Compartilhado de outro app (Android: "Compartilhar > Autostory")
     const shared = [params.get('url'), params.get('text'), params.get('title')].join(' ').match(/https?:\/\/\S+/);
     if (shared) {

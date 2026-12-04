@@ -1,6 +1,6 @@
 // Service worker: deixa o app instalável e abre rápido (cache do "app shell").
-const CACHE = 'autostory-v1';
-const SHELL = ['/', '/css/app.css', '/js/storage.js', '/js/backgrounds.js', '/js/renderer.js', '/js/app.js',
+const CACHE = 'autostory-v2';
+const SHELL = ['/', '/css/app.css', '/js/storage.js', '/js/backgrounds.js', '/js/renderer.js', '/js/text.js', '/js/share.js', '/js/app.js', '/js/photo.js',
   '/manifest.webmanifest', '/icons/icon.svg', '/icons/icon-192.png', '/icons/icon-512.png'];
 
 self.addEventListener('install', (e) => {
@@ -12,7 +12,7 @@ self.addEventListener('activate', (e) => {
 self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
   if (e.request.method !== 'GET' || url.origin !== location.origin) return;
-  if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/auth/') || url.pathname.startsWith('/generated/')) return;
+  if (url.pathname.startsWith('/api/')) return;
   // network-first: sempre a versão mais nova quando há internet
   const req = url.pathname === '/' ? new Request('/') : e.request;
   e.respondWith(

@@ -1,5 +1,6 @@
 // Extração de imagens, título e preço de produtos do Mercado Livre, OLX, Shopee e Amazon.
 const cheerio = require('cheerio');
+const pyscraper = require('./pyscraper');
 
 const BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
@@ -334,6 +335,9 @@ async function extractProduct(rawUrl) {
   if (!detectStore(url.hostname))
     throw Object.assign(new Error('Loja não suportada. Use Mercado Livre, OLX, Shopee ou Amazon.'), { status: 400 });
 
+  // Mercado Livre, OLX e Shopee: robô em Python (scraper/), que devolve a foto principal.
+  if (pyscraper.PY_STORES.has(detectStore(url.hostname))) return extractWithRobot(url.href);
+
   let { html, finalUrl } = await fetchHtml(url.href);
   const store = detectStore(new URL(finalUrl).hostname) || detectStore(url.hostname);
 
@@ -368,4 +372,24 @@ async function extractProduct(rawUrl) {
   };
 }
 
-module.exports = { extractProduct, detectStore };
+// Mensagens que o robô pode devolver ao usuário (fixas no código Python); qualquer outra vira genérica.
+const ROBOT_CODES = new Set(['loja', 'dominio', 'manual', 'nao_encontrado']);
+
+async function extractWithRobot(href) {
+  const r = await pyscraper.runScraper(href);
+  if (!r || !r.ok) {
+    const msg = ROBOT_CODES.has(r?.code) && r.error ? r.error : 'Não foi possível pegar a foto desse anúncio. Adicione as fotos do dispositivo.';
+    throw Object.assign(new Error(msg), { status: r?.status >= 400 && r?.status < 600 ? r.status : 422 });
+  }
+  return {
+    store: r.store,
+    url: r.url,
+    title: String(r.title || '').replace(/\s+/g, ' ').slice(0, 140),
+    price: r.price || '',
+    oldPrice: '',
+    currency: 'BRL',
+    images: [r.image].filter((u) => typeof u === 'string' && /^https:/.test(u)),
+  };
+}
+
+module.exports = { extractProduct, detectStore, extractWithRobot };

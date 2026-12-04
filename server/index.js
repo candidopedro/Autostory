@@ -1,35 +1,21 @@
-// Autostory tool v1.0 — servidor
+// Autostory tool v1.1.0 — servidor
 require('./env');
-const fs = require('fs');
 const path = require('path');
-const crypto = require('crypto');
 const express = require('express');
 const multer = require('multer');
 const { extractProduct } = require('./extract');
-const sessions = require('./sessions');
+const { createStoryCraft } = require('./storycraft/pipeline');
+const { StoryError, userError } = require('./storycraft/errors');
+const { MAX_BYTES } = require('./storycraft/upload');
 
 const PORT = Number(process.env.PORT || 3000);
-const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || `http://localhost:${PORT}`).replace(/\/$/, '');
-const N8N_WEBHOOK_URL = process.env.N8N_WEBHOOK_URL || '';
-const N8N_WEBHOOK_SECRET = process.env.N8N_WEBHOOK_SECRET || '';
-const IG_APP_ID = process.env.IG_APP_ID || '';
-const IG_APP_SECRET = process.env.IG_APP_SECRET || '';
-const IG_REDIRECT_URI = process.env.IG_REDIRECT_URI || `${PUBLIC_BASE_URL}/auth/instagram/callback`;
-const DEV_FAKE_LOGIN = process.env.DEV_FAKE_LOGIN === '1';
-const GRAPH = 'https://graph.instagram.com/v21.0';
-
-const GENERATED_DIR = path.join(__dirname, '..', 'generated');
-fs.mkdirSync(GENERATED_DIR, { recursive: true });
 
 const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '100kb' }));
-app.use(sessions.middleware);
 
 app.use(express.static(path.join(__dirname, '..', 'public'), { extensions: ['html'] }));
-// Imagens geradas precisam de URL pública: a API do Instagram baixa a imagem por URL.
-app.use('/generated', express.static(GENERATED_DIR, { maxAge: '1h' }));
 
 const wrap = (fn) => (req, res) =>
   Promise.resolve(fn(req, res)).catch((err) => {
@@ -82,150 +68,41 @@ app.get(
   })
 );
 
-// ---------------- Login com Instagram ----------------
-app.get('/api/me', (req, res) => {
-  const ig = req.session.instagram;
-  res.json({
-    loggedIn: !!ig,
-    username: ig?.username || null,
-    picture: ig?.picture || null,
-    loginAvailable: !!(IG_APP_ID && IG_APP_SECRET) || DEV_FAKE_LOGIN,
-    postingAvailable: !!N8N_WEBHOOK_URL,
-  });
+// ---------------- StoryCraft: Foto -> Story (AGENTS.md) ----------------
+const storycraft = createStoryCraft();
+const photoUpload = multer({
+  storage: multer.memoryStorage(), // nada é gravado em disco (B6: retenção mínima)
+  limits: { fileSize: MAX_BYTES, files: 1, fields: 4, fieldSize: 2048, parts: 6 },
 });
 
-app.get('/auth/instagram', (req, res) => {
-  if (DEV_FAKE_LOGIN && !IG_APP_ID) {
-    req.session.instagram = { userId: 'dev', username: 'conta_teste', accessToken: 'dev-token', picture: null };
-    sessions.save(req);
-    return res.redirect('/auth/done.html');
-  }
-  if (!IG_APP_ID || !IG_APP_SECRET) return res.status(503).send('Login com Instagram não configurado (IG_APP_ID / IG_APP_SECRET).');
-  const state = crypto.randomBytes(16).toString('hex');
-  req.session.oauthState = state;
-  sessions.save(req);
-  const u = new URL('https://www.instagram.com/oauth/authorize');
-  u.search = new URLSearchParams({
-    client_id: IG_APP_ID,
-    redirect_uri: IG_REDIRECT_URI,
-    response_type: 'code',
-    scope: 'instagram_business_basic,instagram_business_content_publish',
-    state,
-  });
-  res.redirect(u.href);
-});
-
-app.get(
-  '/auth/instagram/callback',
-  wrap(async (req, res) => {
-    const { code, state, error_description } = req.query;
-    if (!code) return res.redirect('/auth/done.html?error=' + encodeURIComponent(error_description || 'Login cancelado.'));
-    if (!state || state !== req.session.oauthState) return res.redirect('/auth/done.html?error=' + encodeURIComponent('Sessão de login inválida.'));
-    delete req.session.oauthState;
-
-    // 1) code -> token de curta duração
-    const shortRes = await fetch('https://api.instagram.com/oauth/access_token', {
-      method: 'POST',
-      body: new URLSearchParams({
-        client_id: IG_APP_ID,
-        client_secret: IG_APP_SECRET,
-        grant_type: 'authorization_code',
-        redirect_uri: IG_REDIRECT_URI,
-        code: String(code).replace(/#_$/, ''),
-      }),
-    });
-    const shortJson = await shortRes.json();
-    const short = shortJson.data?.[0] || shortJson;
-    if (!short.access_token) throw Object.assign(new Error('Falha no login com Instagram.'), { status: 502 });
-
-    // 2) token de longa duração (60 dias)
-    const longRes = await fetch(
-      `https://graph.instagram.com/access_token?grant_type=ig_exchange_token&client_secret=${encodeURIComponent(
-        IG_APP_SECRET
-      )}&access_token=${encodeURIComponent(short.access_token)}`
-    );
-    const long = await longRes.json();
-    const accessToken = long.access_token || short.access_token;
-
-    // 3) perfil
-    const meRes = await fetch(`${GRAPH}/me?fields=user_id,username,profile_picture_url&access_token=${encodeURIComponent(accessToken)}`);
-    const me = await meRes.json();
-
-    req.session.instagram = {
-      userId: String(me.user_id || short.user_id),
-      username: me.username || '',
-      picture: me.profile_picture_url || null,
-      accessToken,
-      expiresAt: long.expires_in ? Date.now() + long.expires_in * 1000 : null,
-    };
-    sessions.save(req);
-    res.redirect('/auth/done.html');
-  })
-);
-
-app.post('/api/logout', (req, res) => {
-  sessions.destroy(req, res);
-  res.json({ ok: true });
-});
-
-// ---------------- Postagem (via n8n) ----------------
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 8 * 1024 * 1024, files: 10 },
-  fileFilter: (_req, file, cb) => cb(null, file.mimetype === 'image/jpeg'),
-});
-
-app.post(
-  '/api/post',
-  upload.array('images', 10),
-  wrap(async (req, res) => {
-    const ig = req.session.instagram;
-    if (!ig) return res.status(401).json({ error: 'Faça login no Instagram para postar.' });
-    if (!N8N_WEBHOOK_URL) return res.status(503).json({ error: 'Webhook do n8n não configurado (N8N_WEBHOOK_URL).' });
-    if (!req.files?.length) return res.status(400).json({ error: 'Nenhuma imagem recebida.' });
-
-    const imageUrls = req.files.map((f) => {
-      const name = `${Date.now()}-${crypto.randomBytes(12).toString('hex')}.jpg`;
-      fs.writeFileSync(path.join(GENERATED_DIR, name), f.buffer);
-      return `${PUBLIC_BASE_URL}/generated/${name}`;
-    });
-
-    const headers = { 'Content-Type': 'application/json' };
-    if (N8N_WEBHOOK_SECRET) headers['X-Autostory-Secret'] = N8N_WEBHOOK_SECRET;
-    const n8nRes = await fetch(N8N_WEBHOOK_URL, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        type: 'instagram_story',
-        images: imageUrls,
-        product: {
-          url: req.body.productUrl || '',
-          title: req.body.title || '',
-          price: req.body.price || '',
-          condition: req.body.condition || '',
-          highlight: req.body.highlight || '',
-        },
-        instagram: { userId: ig.userId, username: ig.username, accessToken: ig.accessToken },
-      }),
-      signal: AbortSignal.timeout(120000),
-    });
-    let data = {};
+app.post('/api/story', (req, res) => {
+  photoUpload.single('photo')(req, res, async (uploadErr) => {
     try {
-      data = await n8nRes.json();
-    } catch {}
-    if (!n8nRes.ok || data.ok === false)
-      return res.status(502).json({ error: data.error || `O fluxo do n8n retornou erro (${n8nRes.status}).` });
-    res.json({ ok: true, posted: imageUrls.length, result: data });
-  })
-);
+      if (uploadErr) throw userError(uploadErr.code === 'LIMIT_FILE_SIZE' ? 'size' : 'type', 400);
+      if (!req.file) throw userError('type');
+      const variant = Number.parseInt(req.body?.variant, 10);
+      const out = await storycraft.generate({
+        buffer: req.file.buffer,
+        ip: req.ip,
+        consent: req.body?.consent === '1',
+        analysis: req.body?.analysis || '',
+        variant: Number.isFinite(variant) ? variant : 0,
+      });
+      res.set('Cache-Control', 'no-store').json({
+        image: 'data:image/jpeg;base64,' + out.jpeg.toString('base64'),
+        analysis: out.analysis,
+        style: out.style,
+        source: out.source,
+        variant: out.variant,
+      });
+    } catch (err) {
+      // B8: só a mensagem pública; nunca prompt, chave, modelo ou resposta do modelo.
+      const e = err instanceof StoryError ? err : userError('internal', 500);
+      res.status(e.status).set('Cache-Control', 'no-store').json({ error: e.publicMessage });
+    }
+  });
+});
 
-// Limpeza: apaga imagens geradas com mais de 24h
-setInterval(() => {
-  const limit = Date.now() - 24 * 3600 * 1000;
-  for (const f of fs.readdirSync(GENERATED_DIR)) {
-    const p = path.join(GENERATED_DIR, f);
-    if (fs.statSync(p).mtimeMs < limit) fs.unlinkSync(p);
-  }
-}, 3600 * 1000).unref();
+if (require.main === module) app.listen(PORT, () => console.log(`Autostory rodando em http://localhost:${PORT}`));
 
-app.listen(PORT, () => console.log(`Autostory rodando em http://localhost:${PORT}`));
+module.exports = app;

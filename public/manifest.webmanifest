@@ -1,7 +1,7 @@
 {
   "name": "Autostory",
   "short_name": "Autostory",
-  "description": "Cole o link de um produto e poste um story no Instagram automaticamente.",
+  "description": "Monte stories a partir do link de um produto ou de uma foto e compartilhe no app que quiser.",
   "id": "/",
   "start_url": "/",
   "scope": "/",
