@@ -1,6 +1,7 @@
 """Testes offline do robô. HTML e imagens são sintéticos (AGENTS.md A11); nada vai à rede."""
 
 import io
+import os
 import unittest
 
 from PIL import Image
@@ -129,55 +130,130 @@ class FindMainImage(unittest.TestCase):
         self.assertEqual(find_main_image("<html></html>", "olx", "https://www.olx.com.br/"), (None, None))
 
 
+class FakeTokenSession(FakeSession):
+    def __init__(self, routes, token_status=200):
+        super().__init__(routes)
+        self.token_status = token_status
+        self.posts = []
+
+    def post(self, url, data=None, **kw):
+        self.posts.append((url, data))
+        body = b'{"access_token":"APP_USR-tok","expires_in":21600}' if self.token_status == 200 else b'{"error":"invalid_client"}'
+        r = FakeResp(self.token_status, body)
+        r._content = body
+        return r
+
+
+ML_ITEM_JSON = '{"title":"Fone X","price":89.9,"pictures":[{"secure_url":"https://http2.mlstatic.com/D_777-MLB4079846257_012025-O.jpg"}]}'
+
+
 class Extract(unittest.TestCase):
-    def test_shopee_cai_para_ua_de_preview(self):
-        url = "https://shopee.com.br/Produto-i.1.2"
+    def setUp(self):
+        core._token_cache.clear()
+        self.env = dict(os.environ)
+        for k in ("ML_ACCESS_TOKEN", "ML_CLIENT_ID", "ML_CLIENT_SECRET"):
+            os.environ.pop(k, None)
 
-        def route(h):
-            body = SHOPEE_PREVIEW if "facebookexternalhit" in h.get("User-Agent", "") else SHOPEE_SPA
-            return FakeResp(200, body.encode())
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self.env)
 
-        res = extract_main_image(url, Fetcher(FakeSession({url: route})))
-        self.assertEqual(res.method, "preview/og_image")
+    def creds(self):
+        os.environ["ML_CLIENT_ID"] = "123"
+        os.environ["ML_CLIENT_SECRET"] = "segredo-de-teste"
 
-    def test_ml_api_como_plano_b(self):
+    def test_ml_pela_api_oficial(self):
+        self.creds()
         url = "https://produto.mercadolivre.com.br/MLB-4079846257-fone-_JM"
         api = "https://api.mercadolibre.com/items/MLB4079846257"
-        sess = FakeSession(
-            {
-                url: (403, "bloqueado"),
-                api: (200, '{"pictures":[{"secure_url":"https://http2.mlstatic.com/D_777-MLB4079846257_012025-O.jpg"}]}'),
-            }
-        )
+        sess = FakeTokenSession({api: (200, ML_ITEM_JSON)})
         res = extract_main_image(url, Fetcher(sess))
-        self.assertEqual(res.method, "api")
-        self.assertIn("D_NQ_NP_2X_777-MLB4079846257_012025-F.jpg", res.image_url)
+        self.assertEqual(res.method, "api/items")
+        self.assertEqual(res.image_url, "https://http2.mlstatic.com/D_NQ_NP_2X_777-MLB4079846257_012025-F.jpg")
+        self.assertEqual((res.title, res.price), ("Fone X", "89.90"))
+        self.assertEqual(sess.posts[0][1]["grant_type"], "client_credentials")
+        # Não lê a página do anúncio (o site bloqueia robôs); só a API.
+        self.assertEqual([c[0] for c in sess.calls], [api])
+
+    def test_ml_token_em_cache(self):
+        self.creds()
+        api = "https://api.mercadolibre.com/items/MLB4079846257"
+        sess = FakeTokenSession({api: (200, ML_ITEM_JSON)})
+        for _ in range(3):
+            extract_main_image("https://produto.mercadolivre.com.br/MLB-4079846257-x", Fetcher(sess))
+        self.assertEqual(len(sess.posts), 1)
+
+    def test_ml_produto_de_catalogo_e_item_escolhido(self):
+        self.assertEqual(core.ml_ids("https://www.mercadolivre.com.br/fone/p/MLB123456789"), ("products", "MLB123456789"))
+        self.assertEqual(
+            core.ml_ids("https://www.mercadolivre.com.br/fone/p/MLB123456789?pdp_filters=item_id%3AMLB5551234567"),
+            ("items", "MLB5551234567"),
+        )
+        go = "https://www.mercadolivre.com.br/gz/account-verification?go=https%3A%2F%2Fproduto.mercadolivre.com.br%2FMLB-4079846257-x"
+        self.assertEqual(core.ml_ids(go), ("items", "MLB4079846257"))
+
+    def test_ml_link_curto_resolvido_pelo_redirect(self):
+        self.creds()
+        short = "https://meli.la/abc"
+        verif = "https://www.mercadolivre.com.br/gz/account-verification?go=https%3A%2F%2Fproduto.mercadolivre.com.br%2FMLB-4079846257-x"
+        api = "https://api.mercadolibre.com/items/MLB4079846257"
+        sess = FakeTokenSession({short: (301, "", {"Location": verif}), verif: (200, "login"), api: (200, ML_ITEM_JSON)})
+        res = extract_main_image(short, Fetcher(sess))
+        self.assertEqual(res.method, "api/items")
+
+    def test_ml_sem_credenciais_vai_para_manual(self):
+        with self.assertRaises(ScraperError) as cm:
+            extract_main_image("https://produto.mercadolivre.com.br/MLB-4079846257-x", Fetcher(FakeTokenSession({})))
+        self.assertEqual(cm.exception.code, "manual")
+
+    def test_ml_credencial_recusada_nao_vaza_segredo(self):
+        self.creds()
+        sess = FakeTokenSession({}, token_status=400)
+        with self.assertRaises(ScraperError) as cm:
+            extract_main_image("https://produto.mercadolivre.com.br/MLB-4079846257-x", Fetcher(sess))
+        self.assertNotIn("segredo-de-teste", str(cm.exception))
+        self.assertEqual(cm.exception.code, "manual")
+        self.assertNotIn("segredo-de-teste", " ".join(cm.exception.tried))
+
+    def test_ml_api_403_vai_para_manual(self):
+        self.creds()
+        api = "https://api.mercadolibre.com/items/MLB4079846257"
+        sess = FakeTokenSession({api: (403, '{"message":"forbidden"}')})
+        with self.assertRaises(ScraperError) as cm:
+            extract_main_image("https://produto.mercadolivre.com.br/MLB-4079846257-x", Fetcher(sess))
+        self.assertEqual(cm.exception.code, "manual")
+        self.assertIn("api: ml_auth", cm.exception.tried)
+
+    def test_olx_pelo_html(self):
+        url = "https://sp.olx.com.br/x-1"
+        res = extract_main_image(url, Fetcher(FakeSession({url: (200, OLX_HTML)})))
+        self.assertEqual(res.method, "html/galeria")
+
+    def test_bloqueio_vai_para_manual_sem_insistir(self):
+        url = "https://sp.olx.com.br/x-1"
+        sess = FakeSession({url: (403, "Attention Required! | Cloudflare")})
+        with self.assertRaises(ScraperError) as cm:
+            extract_main_image(url, Fetcher(sess))
+        self.assertEqual(cm.exception.code, "manual")
+        self.assertEqual(len(sess.calls), 1)  # uma leitura só, sem trocar de identidade
+
+    def test_shopee_casca_javascript_vai_para_manual(self):
+        url = "https://shopee.com.br/Produto-i.1.2"
+        with self.assertRaises(ScraperError) as cm:
+            extract_main_image(url, Fetcher(FakeSession({url: (200, SHOPEE_SPA)})))
+        self.assertEqual(cm.exception.code, "manual")
 
     def test_redirect_para_fora_das_lojas_e_recusado(self):
-        url = "https://meli.la/abc"
+        url = "https://sp.olx.com.br/abc"
         sess = FakeSession({url: (302, "", {"Location": "https://169.254.169.254/latest/meta-data"})})
         with self.assertRaises(ScraperError) as cm:
             Fetcher(sess).get(url)
         self.assertEqual(cm.exception.code, "dominio")
         self.assertEqual(len(sess.calls), 1)
 
-    def test_link_curto_seguido(self):
-        short = "https://meli.la/abc"
-        page = "https://produto.mercadolivre.com.br/MLB-1"
-        sess = FakeSession({short: (301, "", {"Location": page}), page: (200, ML_HTML)})
-        res = extract_main_image(short, Fetcher(sess))
-        self.assertEqual(res.page_url, page)
-
     def test_loja_nao_suportada(self):
         with self.assertRaises(ScraperError):
             extract_main_image("https://www.amazon.com.br/dp/X", Fetcher(FakeSession({})))
-
-    def test_sem_foto_lista_tentativas(self):
-        url = "https://sp.olx.com.br/x-1"
-        with self.assertRaises(ScraperError) as cm:
-            extract_main_image(url, Fetcher(FakeSession({url: (403, "captcha")})))
-        self.assertEqual(cm.exception.code, "sem_foto")
-        self.assertTrue(cm.exception.tried)
 
 
 class Download(unittest.TestCase):

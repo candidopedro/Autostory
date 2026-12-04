@@ -1,6 +1,10 @@
 """Extração da foto principal de anúncios (Mercado Livre, OLX, Shopee).
 
-Fluxo: URL do anúncio -> HTML -> URL da foto principal -> bytes da imagem validados.
+Fluxo: URL do anúncio -> URL da foto principal -> bytes da imagem validados.
+- Mercado Livre: API oficial (o site manda robôs para uma tela de login).
+- OLX e Shopee: uma leitura do HTML. Se a loja bloquear, o usuário envia a foto
+  manualmente. O robô não se disfarça de navegador nem de outro crawler para driblar
+  bloqueios anti-robô (decisão do dono do projeto em 2026-12-04).
 
 Guardas (não remova sem ler o motivo):
 - Só aceitamos URLs de anúncio dos domínios das três lojas, e cada redirecionamento é
@@ -13,10 +17,12 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import re
+import time
 from dataclasses import dataclass, field
-from typing import Callable, Iterable, Optional
-from urllib.parse import urljoin, urlsplit
+from typing import Optional
+from urllib.parse import unquote, urljoin, urlsplit
 
 import requests
 from bs4 import BeautifulSoup
@@ -26,8 +32,6 @@ BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
-# Crawler de preview de links: algumas lojas (Shopee) só entregam as meta tags para ele.
-PREVIEW_UA = "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)"
 
 TIMEOUT = 15
 MAX_HTML_BYTES = 5 * 1024 * 1024
@@ -76,6 +80,8 @@ class Result:
     image_url: str
     method: str
     tried: list = field(default_factory=list)
+    title: str = ""
+    price: str = ""
 
     def as_dict(self) -> dict:
         return {
@@ -83,6 +89,8 @@ class Result:
             "url": self.page_url,
             "image": self.image_url,
             "method": self.method,
+            "title": self.title,
+            "price": self.price,
             "tried": self.tried,
         }
 
@@ -292,53 +300,98 @@ def find_main_image(html: str, store: str, base_url: str) -> tuple:
     return None, None
 
 
-# ---------------------------------------------------------------- APIs públicas (plano B)
+# ---------------------------------------------------------------- Mercado Livre: API oficial
 
-ML_ITEM = re.compile(r"MLB-?(\d{6,})", re.I)
-ML_PRODUCT = re.compile(r"/p/(MLB\d{6,})", re.I)
-SHOPEE_IDS = re.compile(r"(?:-i\.|/product/)(\d+)[./](\d+)")
+ML_API = "https://api.mercadolibre.com"
+ML_TOKEN_URL = ML_API + "/oauth/token"
+# Ordem importa: o item escolhido (item_id/wid) vale mais que o produto de catálogo (/p/).
+ML_ITEM_PARAM = re.compile(r"(?:item_id|wid)(?:%3A|[:=])(MLB)-?(\d{6,})", re.I)
+ML_PRODUCT = re.compile(r"/p/(MLB)(\d{6,})", re.I)
+ML_ITEM = re.compile(r"(MLB)-?(\d{6,})", re.I)
+
+_token_cache: dict = {}
 
 
-def _ml_api(page_url: str, get: Callable) -> Optional[str]:
-    m = ML_PRODUCT.search(page_url)
-    api = f"https://api.mercadolibre.com/products/{m.group(1).upper()}" if m else None
-    if not api:
-        m = ML_ITEM.search(page_url)
-        api = f"https://api.mercadolibre.com/items/MLB{m.group(1)}" if m else None
-    if not api:
+def ml_ids(url: str) -> tuple:
+    """Extrai ("items"|"products", "MLB123") de um link do Mercado Livre, inclusive de dentro
+    do parâmetro go= da página de verificação para onde o site manda acessos automáticos."""
+    text = unquote(unquote(url))
+    m = ML_ITEM_PARAM.search(text)
+    if m:
+        return "items", "MLB" + m.group(2)
+    m = ML_PRODUCT.search(text)
+    if m:
+        return "products", "MLB" + m.group(2)
+    m = ML_ITEM.search(text)
+    if m:
+        return "items", "MLB" + m.group(2)
+    return None, None
+
+
+def ml_access_token(session: requests.Session, now: Optional[float] = None) -> Optional[str]:
+    """Token da aplicação (OAuth client_credentials) a partir de ML_CLIENT_ID/ML_CLIENT_SECRET,
+    guardado em memória até perto de expirar. ML_ACCESS_TOKEN, se definido, é usado direto."""
+    direct = os.environ.get("ML_ACCESS_TOKEN", "").strip()
+    if direct:
+        return direct
+    cid = os.environ.get("ML_CLIENT_ID", "").strip()
+    secret = os.environ.get("ML_CLIENT_SECRET", "").strip()
+    if not (cid and secret):
         return None
-    r = get(api, headers={"Accept": "application/json"})
+    now = time.time() if now is None else now
+    cached = _token_cache.get(cid)
+    if cached and cached[1] > now:
+        return cached[0]
+    r = session.post(
+        ML_TOKEN_URL,
+        data={"grant_type": "client_credentials", "client_id": cid, "client_secret": secret},
+        headers={"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded"},
+        timeout=TIMEOUT,
+        allow_redirects=False,
+    )
     if r.status_code != 200:
-        return None
-    pics = (r.json() or {}).get("pictures") or []
-    if pics:
-        u = pics[0].get("secure_url") or pics[0].get("url")
-        return ml_hires(u) if u else None
-    return None
+        # Nunca incluir o segredo ou a resposta na mensagem (AGENTS.md A8).
+        raise ScraperError("Não foi possível autenticar na API do Mercado Livre.", "ml_auth", 502)
+    data = r.json()
+    tok = data.get("access_token")
+    if not tok:
+        raise ScraperError("Não foi possível autenticar na API do Mercado Livre.", "ml_auth", 502)
+    _token_cache[cid] = (tok, now + max(60, int(data.get("expires_in", 3600)) - 120))
+    return tok
 
 
-def _shopee_api(page_url: str, get: Callable) -> Optional[str]:
-    m = SHOPEE_IDS.search(page_url)
-    if not m:
-        return None
-    shop_id, item_id = m.group(1), m.group(2)
-    api = f"https://shopee.com.br/api/v4/pdp/get_pc?item_id={item_id}&shop_id={shop_id}"
-    r = get(api, headers={"Accept": "application/json", "Referer": page_url})
+def ml_from_api(kind: str, mlb: str, token: str, fetcher: "Fetcher") -> dict:
+    r = fetcher.get(
+        f"{ML_API}/{kind}/{mlb}",
+        headers={"Accept": "application/json", "Authorization": f"Bearer {token}"},
+    )
+    if r.status_code in (401, 403):
+        _token_cache.clear()
+        raise ScraperError("A API do Mercado Livre recusou o acesso.", "ml_auth", 502)
+    if r.status_code == 404:
+        raise ScraperError("Anúncio não encontrado no Mercado Livre.", "nao_encontrado", 404)
     if r.status_code != 200:
-        return None
-    try:
-        data = r.json()
-    except ValueError:
-        return None
-    item = ((data or {}).get("data") or {}).get("item") or {}
-    img = item.get("image") or ((item.get("images") or [None])[0])
-    return f"https://down-br.img.susercontent.com/file/{img}" if img else None
-
-
-API_FALLBACK: dict = {"mercadolivre": _ml_api, "shopee": _shopee_api}
+        raise ScraperError(f"A API do Mercado Livre respondeu HTTP {r.status_code}.", "ml_api", 502)
+    data = r.json() or {}
+    pics = data.get("pictures") or []
+    img = (pics[0].get("secure_url") or pics[0].get("url")) if pics else None
+    if not img:
+        raise ScraperError("O anúncio não tem fotos na API do Mercado Livre.", "sem_foto", 422)
+    price = data.get("price")
+    if price is None:
+        price = (data.get("buy_box_winner") or {}).get("price")
+    return {
+        "image": ml_hires(_abs(img, ML_API) or img),
+        "title": (data.get("title") or data.get("name") or "")[:140],
+        "price": f"{float(price):.2f}" if isinstance(price, (int, float)) else "",
+    }
 
 
 # ---------------------------------------------------------------- rede
+
+
+def _api_or_store(u: str) -> bool:
+    return detect_store(u) is not None or urlsplit(u).hostname == "api.mercadolibre.com"
 
 
 class Fetcher:
@@ -348,18 +401,19 @@ class Fetcher:
         self.s = session or requests.Session()
 
     def get(self, url: str, ua: str = BROWSER_UA, headers: Optional[dict] = None, hosts_ok=None, max_bytes=MAX_HTML_BYTES):
-        hosts_ok = hosts_ok or (lambda u: detect_store(u) is not None or urlsplit(u).hostname == "api.mercadolibre.com")
+        hosts_ok = hosts_ok or _api_or_store
         h = {
             "User-Agent": ua,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8",
         }
         h.update(headers or {})
+        visited = [url]
         for _ in range(MAX_REDIRECTS + 1):
             if urlsplit(url).scheme != "https" or not hosts_ok(url):
                 raise ScraperError("Link fora das lojas suportadas.", "dominio", 400)
             r = self.s.get(url, headers=h, timeout=TIMEOUT, allow_redirects=False, stream=True)
-            if r.is_redirect or r.status_code in (301, 302, 303, 307, 308):
+            if r.status_code in (301, 302, 303, 307, 308):
                 loc = r.headers.get("Location")
                 r.close()
                 if not loc:
@@ -367,6 +421,7 @@ class Fetcher:
                 url = urljoin(url, loc)
                 if url.startswith("http://"):
                     url = "https://" + url[len("http://"):]
+                visited.append(url)
                 continue
             body = b""
             for chunk in r.iter_content(65536):
@@ -376,12 +431,27 @@ class Fetcher:
                     raise ScraperError("Resposta grande demais.", "tamanho", 413)
             r._content = body
             r.final_url = url
+            r.visited = visited
             return r
         raise ScraperError("Redirecionamentos demais.", "redirect", 400)
 
 
+MANUAL_MSG = "Não foi possível pegar a foto desse anúncio automaticamente. Adicione as fotos do dispositivo."
+
+
+def _manual(tried: list) -> ScraperError:
+    err = ScraperError(MANUAL_MSG, "manual", 422)
+    err.tried = tried
+    return err
+
+
 def extract_main_image(page_url: str, fetcher: Optional[Fetcher] = None) -> Result:
-    """Encontra a URL da foto principal de um anúncio."""
+    """Encontra a URL da foto principal de um anúncio.
+
+    Mercado Livre: API oficial (precisa de ML_CLIENT_ID/ML_CLIENT_SECRET).
+    OLX e Shopee: uma leitura do HTML como navegador comum. Sem tentativas de driblar
+    bloqueios anti-robô: se a loja bloquear, o usuário envia a foto manualmente.
+    """
     page_url = (page_url or "").strip()
     store = detect_store(page_url)
     if urlsplit(page_url).scheme not in ("http", "https") or not store:
@@ -389,39 +459,62 @@ def extract_main_image(page_url: str, fetcher: Optional[Fetcher] = None) -> Resu
     if page_url.startswith("http://"):
         page_url = "https://" + page_url[len("http://"):]
     f = fetcher or Fetcher()
-    tried = []
-    final = page_url
+    tried: list = []
 
-    for ua_name, ua in (("navegador", BROWSER_UA), ("preview", PREVIEW_UA)):
+    if store == "mercadolivre":
         try:
-            r = f.get(final, ua=ua)
+            token = ml_access_token(f.s)
+        except (requests.RequestException, ValueError, ScraperError) as e:
+            tried.append(f"api: token ({getattr(e, 'code', type(e).__name__)})")
+            raise _manual(tried)
+        if not token:
+            tried.append("api: ML_CLIENT_ID/ML_CLIENT_SECRET não configurados")
+            raise _manual(tried)
+        kind, mlb = ml_ids(page_url)
+        final = page_url
+        if not mlb:
+            # Link curto (meli.la): segue os redirecionamentos só para achar o código MLB.
+            try:
+                r = f.get(page_url)
+                for u in r.visited:
+                    kind, mlb = ml_ids(u)
+                    if mlb:
+                        final = u if detect_store(u) else page_url
+                        break
+            except requests.RequestException as e:
+                tried.append(f"link curto: falha de rede ({type(e).__name__})")
+        if not mlb:
+            tried.append("api: código MLB não encontrado no link")
+            raise _manual(tried)
+        try:
+            data = ml_from_api(kind, mlb, token, f)
         except requests.RequestException as e:
-            tried.append(f"{ua_name}: falha de rede ({type(e).__name__})")
-            continue
-        final = r.final_url
-        store = detect_store(final) or store
-        tried.append(f"{ua_name}: HTTP {r.status_code}, {len(r.content)} bytes")
-        if r.status_code != 200:
-            continue
+            tried.append(f"api: falha de rede ({type(e).__name__})")
+            raise _manual(tried)
+        except ScraperError as e:
+            tried.append(f"api: {e.code}")
+            if e.code == "nao_encontrado":
+                raise
+            raise _manual(tried)
+        if not is_image_host(data["image"]):
+            tried.append("api: imagem fora do CDN")
+            raise _manual(tried)
+        return Result(store, final, data["image"], f"api/{kind}", tried, data["title"], data["price"])
+
+    try:
+        r = f.get(page_url)
+    except requests.RequestException as e:
+        tried.append(f"html: falha de rede ({type(e).__name__})")
+        raise _manual(tried)
+    final = r.final_url
+    store = detect_store(final) or store
+    tried.append(f"html: HTTP {r.status_code}, {len(r.content)} bytes")
+    if r.status_code == 200:
         u, how = find_main_image(r.text, store, final)
         if u and is_image_host(u):
-            return Result(store, final, u, f"{ua_name}/{how}", tried)
-        tried.append(f"{ua_name}: nenhuma foto no HTML")
-
-    api = API_FALLBACK.get(store)
-    if api:
-        try:
-            u = api(final, lambda url, headers=None: f.get(url, headers=headers))
-        except (requests.RequestException, ValueError, ScraperError) as e:
-            u = None
-            tried.append(f"api: {type(e).__name__}")
-        if u and is_image_host(u):
-            return Result(store, final, u, "api", tried)
-        tried.append("api: sem foto")
-
-    err = ScraperError("Não foi possível encontrar a foto desse anúncio.", "sem_foto", 422)
-    err.tried = tried
-    raise err
+            return Result(store, final, u, f"html/{how}", tried)
+        tried.append("html: nenhuma foto no HTML")
+    raise _manual(tried)
 
 
 def _check_image(data: bytes) -> Image.Image:

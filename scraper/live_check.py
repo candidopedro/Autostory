@@ -23,7 +23,20 @@ URLS = [
 ]
 
 
+def load_env():
+    """Lê ML_CLIENT_ID/ML_CLIENT_SECRET do .env do projeto, se existir (não sobrescreve o ambiente)."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".env")
+    if not os.path.exists(path):
+        return
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            k, sep, v = line.strip().partition("=")
+            if sep and k.startswith("ML_") and v and k not in os.environ:
+                os.environ[k] = v.strip().strip('"')
+
+
 def main(urls):
+    load_env()
     out_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "out")
     os.makedirs(out_dir, exist_ok=True)
     report = []

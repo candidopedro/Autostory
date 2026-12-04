@@ -44,7 +44,9 @@ Outros detalhes:
 
 ```
 server/index.js            API: extração, proxy de imagens das lojas, /api/story
-server/extract.js          extratores por loja + Open Graph/JSON-LD
+server/extract.js          extração de produtos (Amazon em Node; demais lojas via robô)
+server/pyscraper.js        ponte para o robô em Python
+scraper/                   robô em Python: foto principal de Mercado Livre, OLX e Shopee
 server/storycraft/         pipeline Foto → Story (AGENTS.md parte B)
   upload.js                B2: magic bytes, tamanho, dimensões, animação
   sanitize.js              B2/B6: decodificação segura, recodificação sem metadados
@@ -85,7 +87,19 @@ O site abre em http://localhost:3000.
 
 - Defina `GEMINI_API_KEY` no `.env` com uma chave do **nível pago** (veja [docs/privacy.md](docs/privacy.md)).
 - Sem chave, **Foto → Story** funciona em modo degradado: composição automática sem IA.
-- A ferramenta **Produto** não usa chave.
+- A ferramenta **Produto** não usa a chave da Gemini.
+
+### Robô de fotos (Mercado Livre, OLX, Shopee)
+
+Links dessas três lojas são enviados ao robô em Python da pasta `scraper/`. Instale as dependências dele (Python 3.10+):
+
+```bash
+cd scraper
+python -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt      # Windows: .venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+No `.env`, aponte `PYTHON_BIN` para esse Python e, para o Mercado Livre, preencha `ML_CLIENT_ID` e `ML_CLIENT_SECRET` com um app gratuito criado em https://developers.mercadolivre.com.br. Detalhes em [scraper/README.md](scraper/README.md).
 
 ## Testes
 
@@ -110,6 +124,7 @@ npm run test:live
 
 ## Observações sobre a extração
 
-- As lojas mudam o HTML com frequência e às vezes bloqueiam acessos automáticos. Por isso cada extrator tem plano B: Open Graph, JSON-LD e uma segunda tentativa como robô de preview de links.
-- A **Shopee** monta a página quase toda por JavaScript, então às vezes só a imagem principal vem. Para isso existe **Adicionar fotos do dispositivo**.
+- **Mercado Livre**: a foto vem da API oficial. Ler o site direto não funciona: ele manda acessos automáticos para uma tela de login.
+- **OLX** e **Shopee**: o robô lê o HTML uma vez, como um navegador comum. Em teste real (2026-12-04), a OLX bloqueou o robô (Cloudflare) e a Shopee entregou a página sem a foto, porque ela é montada por JavaScript. Nesses casos o site cai em **Adicionar fotos do dispositivo**. O robô não tenta se disfarçar para driblar bloqueios.
+- **Amazon** continua no extrator em Node (`server/extract.js`), com Open Graph e JSON-LD.
 - Links curtos (`amzn.to`, `meli.la`, `s.shopee.com.br`) são seguidos automaticamente.
